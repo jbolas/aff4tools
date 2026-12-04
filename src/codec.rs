@@ -306,6 +306,43 @@ pub fn decompress_chunk(
     chunk_size: usize,
     locus: &Locus,
 ) -> Result<Vec<u8>> {
+    let out = decode_chunk_permitting_empty(codec, input, chunk_size, locus)?;
+
+    // A chunk carrying no data is not a real chunk. Every decoder here accepts
+    // some input meaning "nothing" — a bare 0x00 is an empty LZ4 block and a
+    // zero-length snappy varint — and passing that on would hand a caller an
+    // empty buffer to hash as though it were evidence.
+    if out.is_empty() {
+        return Err(Error::malformed(
+            locus.clone(),
+            format!(
+                "{} chunk decompressed to zero bytes; a chunk always carries data",
+                codec.name()
+            ),
+        ));
+    }
+
+    Ok(out)
+}
+
+/// Decode one chunk as [`decompress_chunk`] does, but return an empty result
+/// rather than refusing it.
+///
+/// For describing a bevy-index entry that lies past its stream's declared
+/// end. Such an entry contributes no byte to the stream, so what it decodes to
+/// is a fact to report, not a chunk to deliver — and the empty block a writer
+/// leaves behind when the stream ends on a chunk boundary is exactly the case
+/// that must be described rather than refused.
+///
+/// # Errors
+///
+/// As [`decompress_chunk`], except that an empty result is not an error.
+pub fn decode_chunk_permitting_empty(
+    codec: Codec,
+    input: &[u8],
+    chunk_size: usize,
+    locus: &Locus,
+) -> Result<Vec<u8>> {
     // `chunk_size` comes from container metadata. Refuse an implausible value
     // before it is ever used as an allocation size — see [`MAX_CHUNK_SIZE`].
     if chunk_size > MAX_CHUNK_SIZE {
@@ -394,16 +431,6 @@ fn decompress_snappy(input: &[u8], chunk_size: usize, locus: &Locus) -> Result<V
         ));
     }
 
-    // A chunk carrying no data is not a real chunk. `snap` accepts a bare
-    // 0x00 varint as "decompresses to nothing", which would hand a caller an
-    // empty buffer to hash as though it were evidence.
-    if declared == 0 {
-        return Err(Error::malformed(
-            locus.clone(),
-            "snappy chunk declares zero bytes; a chunk always carries data".to_owned(),
-        ));
-    }
-
     snap::raw::Decoder::new()
         .decompress_vec(input)
         .map_err(|e| {
@@ -477,13 +504,6 @@ fn decompress_zlib(input: &[u8], chunk_size: usize, locus: &Locus) -> Result<Vec
         ));
     }
 
-    if out.is_empty() {
-        return Err(Error::malformed(
-            locus.clone(),
-            "zlib chunk decompressed to zero bytes; a chunk always carries data".to_owned(),
-        ));
-    }
-
     Ok(out)
 }
 
@@ -506,18 +526,8 @@ fn decompress_zlib(input: &[u8], chunk_size: usize, locus: &Locus) -> Result<Vec
 /// fail here, exactly as it fails in pyaff4 itself. No such container exists in
 /// the corpus to check against, which is part of why LZ4 has no fixture.
 fn decompress_lz4(input: &[u8], chunk_size: usize, locus: &Locus) -> Result<Vec<u8>> {
-    let out = lz4_flex::block::decompress(input, chunk_size).map_err(|e| {
-        Error::malformed(locus.clone(), format!("lz4 chunk will not decompress: {e}"))
-    })?;
-
-    if out.is_empty() {
-        return Err(Error::malformed(
-            locus.clone(),
-            "lz4 chunk decompressed to zero bytes; a chunk always carries data".to_owned(),
-        ));
-    }
-
-    Ok(out)
+    lz4_flex::block::decompress(input, chunk_size)
+        .map_err(|e| Error::malformed(locus.clone(), format!("lz4 chunk will not decompress: {e}")))
 }
 
 #[cfg(test)]

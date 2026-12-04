@@ -72,26 +72,28 @@ pub enum Outcome {
     NotVerifiable {
         /// Why this digest could not be recomputed.
         reason: String,
-        /// Whether the evidence itself could not be read.
+        /// Whether reading the stored data stopped on an error.
         ///
         /// Both kinds print the same way, but they are not the same finding.
-        /// [`Declined::Unreadable`] means the container holds a digest over
-        /// bytes that could not be retrieved — damage, or a truncated
-        /// acquisition. [`Declined::NotSupported`] means the bytes are fine
-        /// and this build cannot do the arithmetic. Only the first is a
-        /// statement about the evidence, so only the first affects the exit
-        /// code.
+        /// [`Declined::Unreadable`] means reading or decoding the bytes a
+        /// digest covers stopped on an error. That names what happened, not
+        /// why: damage, a truncated acquisition, and a defect in this reader
+        /// all land here, and the error itself says which.
+        /// [`Declined::NotSupported`] means this build lacks the capability
+        /// and never tried. Only the first can be a statement about the
+        /// evidence, so only the first affects the exit code.
         cause: Declined,
     },
 }
 
-/// Classify a read failure as damaged evidence or an unsupported capability.
+/// Classify a read failure as a read error or an unsupported capability.
 ///
 /// [`Error::Unsupported`] is this build's limit, never the container's fault:
 /// a codec recognised but deliberately not decompressed (raw deflate, Rekall
 /// snappy) leaves the evidence perfectly intact. Everything else — a failed
-/// ZIP checksum, a corrupt compressed stream, an I/O error — means the bytes
-/// a digest covers could not be retrieved.
+/// ZIP checksum, a chunk that will not decode, an I/O error — means reading
+/// the bytes a digest covers stopped on an error. The classification does not
+/// claim the evidence is damaged; the error text carries the cause.
 fn classify_read_failure(error: &crate::error::Error) -> Declined {
     match error {
         crate::error::Error::Unsupported { .. } => Declined::NotSupported,
@@ -107,16 +109,19 @@ fn classify_read_failure(error: &crate::error::Error) -> Declined {
 /// waiting to happen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum Declined {
-    /// The evidence bytes could not be retrieved: a segment that would not
-    /// decompress, a stream that would not open, a ZIP member that failed its
-    /// checksum. A finding about the container's *contents*.
+    /// A read was attempted and stopped on an error other than
+    /// [`Error::Unsupported`](crate::error::Error::Unsupported): a member
+    /// that is missing or fails its checksum, an index or chunk that will not
+    /// decode, a stream that delivers less than its `aff4:size`, an I/O
+    /// error. This names what happened, not why; the error carries the cause.
     ///
-    /// Not every error qualifies. Metadata that does not describe an image
-    /// well enough to read it — a stream declaring no size, an image naming no
-    /// `dataStream`, a map whose segments live in a volume that was not
-    /// supplied — is a gap in the description, not damaged evidence. A single
-    /// stripe of a striped set produces exactly that and is entirely normal,
-    /// so those stay [`Declined::NotSupported`] and leave the exit code alone.
+    /// Metadata that does not describe the data well enough to read it lands
+    /// here too when it surfaces as a read error: a stream declaring no
+    /// `aff4:size` fails to open, and its digests are counted here.
+    ///
+    /// Gaps the verifier recognizes *before* reading are declined instead,
+    /// as [`Declined::NotSupported`]: a map whose segments are stored in
+    /// another volume, or an image whose map cannot be resolved.
     Unreadable,
     /// The container is intact; this build cannot compute the digest, or the
     /// value's input is not defined well enough to recompute. A statement
@@ -415,7 +420,8 @@ impl VerificationReport {
             .sum()
     }
 
-    /// How many were not recomputed because the evidence could not be read.
+    /// How many were not recomputed because reading the stored data stopped
+    /// on an error.
     ///
     /// A subset of [`Self::not_verifiable_count`]. The rest are digests this
     /// build cannot compute, which says nothing about the container.
@@ -435,7 +441,7 @@ impl VerificationReport {
             .count()
     }
 
-    /// Whether any recorded digest covers bytes that could not be read.
+    /// Whether reading the bytes any recorded digest covers stopped on an error.
     ///
     /// Distinct from [`Self::has_mismatch`]: a mismatch says the evidence does
     /// not match its digests, this says the question could not be asked. Both
@@ -1803,10 +1809,11 @@ fn verify_stream(
     // completion paths below.
     let _ = image;
 
-    if let Err(error) = read {
-        report_stream_read_failure(object, &recorded, fused.as_deref_mut(), &error, session);
+    if let Err(error) = &read {
+        report_stream_read_failure(object, &recorded, fused.as_deref_mut(), error, session);
         return;
     }
+    note_past_end(object, &stream, &read, session);
 
     if feeding && let Some(fused) = fused {
         fused.after_stream();
@@ -1825,6 +1832,63 @@ fn verify_stream(
             session,
         );
     }
+}
+
+/// How many entries past a stream's end a note lists before summarizing.
+const PAST_END_LISTED: usize = 8;
+
+/// Describe the bevy-index entries a stream lists past its declared end.
+///
+/// Not a deviation and not a failure: these entries add no byte to the
+/// stream, so no digest covers them and none was affected by them. But stored
+/// data sits there, and a report that passed over it in silence would leave
+/// the examiner unaware it exists. A failed read notes nothing here: it is
+/// reported against the digests the stream claimed.
+fn note_past_end(
+    object: &crate::model::Aff4Object,
+    stream: &ImageStream,
+    read: &Result<Vec<crate::stream::EntryPastEnd>>,
+    session: &mut Session,
+) {
+    use crate::stream::PastEndContent;
+    use std::fmt::Write as _;
+
+    let Ok(past_end) = read else { return };
+    if past_end.is_empty() {
+        return;
+    }
+    let arn = &object.arn;
+    let mut note = format!(
+        "Stream {arn} declares aff4:size {} ({} chunk(s) of {} bytes), but its bevy \
+         index lists {} entry(ies) past that end. They add no byte to the stream \
+         and no recorded digest covers them; they were described, not decoded as \
+         evidence:",
+        stream.size(),
+        stream.size().div_ceil(stream.chunk_size() as u64),
+        stream.chunk_size(),
+        past_end.len(),
+    );
+    for entry in past_end.iter().take(PAST_END_LISTED) {
+        let _ = write!(note, "\n    {entry}");
+    }
+    if past_end.len() > PAST_END_LISTED {
+        let _ = write!(
+            note,
+            "\n    ...and {} more",
+            past_end.len() - PAST_END_LISTED
+        );
+    }
+    let all_empty = past_end
+        .iter()
+        .all(|e| matches!(e.content, PastEndContent::Decoded { length: 0, .. }));
+    if all_empty && stream.size().is_multiple_of(stream.chunk_size() as u64) {
+        note.push_str(
+            "\n  The stream ends exactly on a chunk boundary, and an empty block \
+             after it is consistent with a writer that flushed its chunk buffer \
+             unconditionally at close.",
+        );
+    }
+    session.note(note);
 }
 
 /// Record that a stream could not be read, against every digest it claimed.

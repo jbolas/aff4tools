@@ -6,14 +6,14 @@ members = ["aff4tools-ffi"]
 # live in exactly one place and cannot drift apart between the library and its
 # C ABI.
 #
-# `rust-version` is the highest any dependency declares (`sha2` 0.11 and `zip`
-# 9 both need 1.88), and the crate's own `let` chains need it too. Raise it when
-# a dependency update does; `docs/tutorial-compiling.md` states the same figure.
+# `rust-version` is the highest any dependency declares (`zip` 9.9 needs
+# 1.89). Raise it when a dependency update does;
+# `docs/tutorial-compiling.md` states the same figure.
 [workspace.package]
 repository = "https://github.com/jbolas/aff4tools"
 license = "MIT"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.89"
 
 [package]
 name = "aff4tools"
@@ -90,7 +90,7 @@ xattr = "1.6"
 #
 # `default-features = false` trims unused codecs (bzip2, zstd, lzma, aes) 
 # from the build.
-zip = { version = "9.5", default-features = false, features = [
+zip = { version = "9.9", default-features = false, features = [
     "deflate-flate2-zlib-rs",
 ] }
 
@@ -106,7 +106,7 @@ predicates = "3"
 serde_json = "1"
 # Temp dirs for mutated-copy tests; corpus fixtures are never touched.
 tempfile = "3"
-zip = { version = "9.5", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 # Optimize dependencies even in debug builds.
 [profile.dev.package."*"]

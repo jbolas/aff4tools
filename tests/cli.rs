@@ -102,12 +102,12 @@ fn unreadable_evidence_exits_nine_and_tool_limits_do_not() {
         .assert()
         .code(9);
     let report = String::from_utf8_lossy(&assert.get_output().stdout).to_string();
-    // Matched on "unreadable" alone: the sentence around it is reviewed and
+    // Matched on "error reading" alone: the sentence around it is reviewed and
     // rewritten, and a test that pins the phrasing turns every language edit
     // into a spurious failure. What must hold is that the finding is named at
     // all, not that it is named in particular words.
     assert!(
-        report.to_lowercase().contains("unreadable"),
+        report.to_lowercase().contains("error reading"),
         "the report must name the finding, not only set the exit code:\n{report}"
     );
 

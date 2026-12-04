@@ -2348,7 +2348,8 @@ fn write_verification(
     if unreadable > 0 {
         writeln!(
             out,
-            "             {unreadable} of those span unreadable bytes"
+            "             {unreadable} of those stopped on an error reading or decoding \
+             stored data (see Checks)"
         )?;
     }
 

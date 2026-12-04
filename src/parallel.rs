@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 
 use crate::error::{Error, Locus, Result};
-use crate::stream::{INDEX_SUFFIX, ImageStream};
+use crate::stream::{EntryPastEnd, INDEX_SUFFIX, ImageStream};
 use crate::zip::ParallelVolume;
 
 /// Numerator of the fraction of host parallelism this tool will occupy.
@@ -508,6 +508,7 @@ struct RawBevy {
 struct PlainBevy {
     chunks: Vec<Vec<u8>>,
     plain_len: u64,
+    past_end: Vec<EntryPastEnd>,
 }
 
 /// The first failure in *stream* order.
@@ -795,20 +796,23 @@ fn decode_bevies(shared: &Shared<'_>) {
 
         let bevy_locus = shared.locus.clone().segment(&raw.name);
         let index_locus = shared.locus.clone().segment(&raw.index_name);
-        let chunks =
-            match shared
-                .stream
-                .decode_bevy(&raw.body, &raw.index, &bevy_locus, &index_locus)
-            {
-                Ok(chunks) => chunks,
-                Err(error) => {
-                    shared.failure.record(raw.seq, error);
-                    shared.filled.notify_all();
-                    return;
-                }
-            };
+        let decoded = match shared.stream.decode_bevy(
+            raw.seq,
+            &raw.name,
+            &raw.body,
+            &raw.index,
+            &bevy_locus,
+            &index_locus,
+        ) {
+            Ok(decoded) => decoded,
+            Err(error) => {
+                shared.failure.record(raw.seq, error);
+                shared.filled.notify_all();
+                return;
+            }
+        };
 
-        let plain_len: u64 = chunks.iter().map(|c| c.len() as u64).sum();
+        let plain_len: u64 = decoded.chunks.iter().map(|c| c.len() as u64).sum();
 
         // Deposit unconditionally: a worker never waits for window space.
         //
@@ -826,7 +830,14 @@ fn decode_bevies(shared: &Shared<'_>) {
             return;
         }
         held.held += plain_len;
-        held.ready.insert(raw.seq, PlainBevy { chunks, plain_len });
+        held.ready.insert(
+            raw.seq,
+            PlainBevy {
+                chunks: decoded.chunks,
+                plain_len,
+                past_end: decoded.past_end,
+            },
+        );
         drop(held);
         shared.filled.notify_all();
     }
@@ -840,17 +851,19 @@ fn decode_bevies(shared: &Shared<'_>) {
 /// thread, with `delivered` local — is what makes the parallel path's digest
 /// identical to the serial one's.
 ///
-/// Returns the outcome, the bytes delivered, and how many bevies were consumed.
+/// Returns the outcome, the bytes delivered, how many bevies were consumed,
+/// and the index entries those bevies list past the stream's end.
 fn consume_in_order(
     shared: &Shared<'_>,
     bevy_count: u64,
     sink: &mut dyn FnMut(&[u8]) -> Result<()>,
     on_bevy: &mut dyn FnMut(u64),
-) -> (Result<()>, u64, u64) {
+) -> (Result<()>, u64, u64, Vec<EntryPastEnd>) {
     let size = shared.stream.size();
     let mut delivered: u64 = 0;
     let mut next_expected: u64 = 0;
     let mut result = Ok(());
+    let mut past_end = Vec::new();
 
     'outer: while next_expected < bevy_count && delivered < size {
         let bevy = {
@@ -885,6 +898,7 @@ fn consume_in_order(
             }
         };
 
+        past_end.extend(bevy.past_end);
         for mut chunk in bevy.chunks {
             if delivered >= size {
                 break;
@@ -915,7 +929,7 @@ fn consume_in_order(
         on_bevy(next_expected);
     }
 
-    (result, delivered, next_expected)
+    (result, delivered, next_expected, past_end)
 }
 
 /// State every thread in one run shares.
@@ -945,6 +959,9 @@ struct Shared<'a> {
 /// `sink` and `on_bevy` run on the calling thread, which is why the caller's
 /// hasher, block digests, and progress observer need no locking and no `Send`.
 ///
+/// Returns the bevy-index entries found past the stream's declared end, as
+/// [`ImageStream::read_all_observed`] does.
+///
 /// # Errors
 ///
 /// As [`ImageStream::read_all`]. When several bevies fail, the one earliest in
@@ -957,7 +974,7 @@ pub fn read_all_parallel(
     sink: &mut dyn FnMut(&[u8]) -> Result<()>,
     on_bevy: &mut dyn FnMut(u64),
     locus: &Locus,
-) -> Result<()> {
+) -> Result<Vec<EntryPastEnd>> {
     let volume_arn = volume.arn().clone();
     let locus = locus.clone().subject(stream.arn().as_str());
     let bevy_count = stream.bevy_count();
@@ -1048,7 +1065,7 @@ pub fn read_all_parallel(
 
         // The consumer is this thread, so `sink`, `on_bevy`, the hasher and the
         // progress observer stay single-threaded and unsynchronised.
-        let (result, delivered, next_expected) =
+        let (result, delivered, next_expected, past_end) =
             consume_in_order(shared, bevy_count, sink, on_bevy);
 
         // Release every waiting thread before the scope joins them.
@@ -1072,10 +1089,10 @@ pub fn read_all_parallel(
             .is_ok()
         {}
 
-        (result, delivered, next_expected)
+        (result, delivered, next_expected, past_end)
     });
 
-    let (result, delivered, consumed_bevies) = outcome;
+    let (result, delivered, consumed_bevies, past_end) = outcome;
     result?;
 
     // A failure outranks the length check — it explains the shortfall — but
@@ -1105,7 +1122,7 @@ pub fn read_all_parallel(
         ));
     }
 
-    Ok(())
+    Ok(past_end)
 }
 
 /// Read a stream in full, in order. Parallelize when the plan and the stream
@@ -1122,7 +1139,7 @@ pub(crate) fn read_stream(
     sink: &mut dyn FnMut(&[u8]) -> Result<()>,
     on_bevy: &mut dyn FnMut(u64),
     locus: &Locus,
-) -> Result<()> {
+) -> Result<Vec<EntryPastEnd>> {
     if plan.is_parallel() && !too_small_to_parallelise(stream.bevy_count()) {
         read_all_parallel(stream, volume, mapping, plan, sink, on_bevy, locus)
     } else {

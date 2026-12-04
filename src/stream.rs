@@ -37,7 +37,7 @@
 use std::collections::{HashMap, VecDeque};
 
 use crate::arn::{Arn, NameMapping};
-use crate::codec::{Codec, decompress_chunk};
+use crate::codec::{Codec, decode_chunk_permitting_empty, decompress_chunk};
 use crate::error::{Error, Locus, Result};
 use crate::lexicon::Lexicon;
 use crate::rdf::Graph;
@@ -86,6 +86,15 @@ pub(crate) fn refuse_short_chunk(
     ))
 }
 
+/// An error's finding without its locus, which the surrounding report already
+/// names.
+fn finding_detail(error: &Error) -> String {
+    match error {
+        Error::Malformed { detail, .. } => detail.clone(),
+        other => other.to_string(),
+    }
+}
+
 /// One chunk's location within its bevy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChunkLocation {
@@ -93,6 +102,86 @@ pub struct ChunkLocation {
     pub offset: u64,
     /// The chunk's stored length, compressed unless it equals the chunk size.
     pub length: u32,
+}
+
+/// A bevy-index entry that lies past the stream's declared end.
+///
+/// Chunk `n` begins at `n × chunkSize`, so an entry whose chunk begins at or
+/// after `aff4:size` contributes no byte to the stream. It is never decoded as
+/// evidence and never hashed. It is *described*, because something is stored
+/// there and a reader of the verification should know what.
+///
+/// A writer that flushes unconditionally leaves one of these whenever the
+/// stream ends exactly on a chunk boundary: an LZ4 block of the single byte
+/// `0x00`, which is what compressing nothing produces.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntryPastEnd {
+    /// The chunk the entry would be, counted from the start of the stream.
+    pub chunk_number: u64,
+    /// The bevy member holding it.
+    pub bevy: String,
+    /// The entry's offset within the bevy, as the index records it.
+    pub offset: u64,
+    /// The entry's stored length, as the index records it.
+    pub stored_length: u32,
+    /// What the stored bytes turned out to be.
+    pub content: PastEndContent,
+}
+
+/// What an [`EntryPastEnd`] holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PastEndContent {
+    /// The stored bytes decode, to `length` bytes.
+    Decoded {
+        /// How many bytes they decode to; zero for an empty block.
+        length: usize,
+        /// Whether every decoded byte is `0x00`. True for an empty block.
+        all_zero: bool,
+    },
+    /// The stored bytes do not decode with the stream's codec.
+    Undecodable {
+        /// Why, as the decoder reported it.
+        reason: String,
+    },
+    /// The index places the entry outside the bevy, or gives it no length,
+    /// so there are no stored bytes to examine.
+    NotLocated {
+        /// Why the entry could not be sliced from the bevy.
+        reason: String,
+    },
+}
+
+impl std::fmt::Display for EntryPastEnd {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "chunk {} (index entry in {} at offset {}, {} stored byte(s)): ",
+            self.chunk_number, self.bevy, self.offset, self.stored_length
+        )?;
+        match &self.content {
+            PastEndContent::Decoded { length: 0, .. } => f.write_str("decodes to zero bytes"),
+            PastEndContent::Decoded {
+                length,
+                all_zero: true,
+            } => write!(f, "decodes to {length} byte(s), all 0x00"),
+            PastEndContent::Decoded {
+                length,
+                all_zero: false,
+            } => write!(f, "decodes to {length} byte(s), not all 0x00"),
+            PastEndContent::Undecodable { reason } => write!(f, "does not decode: {reason}"),
+            PastEndContent::NotLocated { reason } => write!(f, "cannot be located: {reason}"),
+        }
+    }
+}
+
+/// One decoded bevy: the chunks within the stream, and any entries past its
+/// end.
+#[derive(Debug, Default)]
+pub struct DecodedBevy {
+    /// Decompressed chunks that begin before `aff4:size`, in chunk order.
+    pub chunks: Vec<Vec<u8>>,
+    /// Index entries whose chunk begins at or after `aff4:size`.
+    pub past_end: Vec<EntryPastEnd>,
 }
 
 /// An `ImageStream` open for reading.
@@ -251,6 +340,7 @@ impl ImageStream {
         locus: &Locus,
     ) -> Result<()> {
         self.read_all_observed(volume, mapping, sink, &mut |_| {}, locus)
+            .map(|_| ())
     }
 
     /// Decompress one bevy into its chunks, in chunk order.
@@ -261,33 +351,107 @@ impl ImageStream {
     /// chunk boundaries — joining them here would force the caller to find
     /// those boundaries again.
     ///
-    /// No truncation is applied. That depends on how many bytes precede this
-    /// bevy in the stream, which a bevy decoded out of order does not know.
+    /// Only chunks that begin before `aff4:size` are decoded as evidence.
+    /// Entries past it are described in [`DecodedBevy::past_end`], never
+    /// refused: they contribute no byte to the stream. The serial reader never
+    /// reaches them, and decoding them here made one empty trailing block fail
+    /// every digest over a stream whose bytes were all intact.
+    ///
+    /// The last chunk is not truncated. That depends on how many bytes precede
+    /// it, which the ordered consumer tracks.
     ///
     /// # Errors
     ///
-    /// [`Error::Malformed`] if the index is unreadable, a chunk falls outside
-    /// the bevy, or a chunk cannot be decompressed.
+    /// [`Error::Malformed`] if the index is unreadable, or a chunk within the
+    /// stream falls outside the bevy or cannot be decompressed.
     pub fn decode_bevy(
         &self,
+        bevy_index: u64,
+        bevy_name: &str,
         bevy: &[u8],
         index: &[u8],
         bevy_locus: &Locus,
         index_locus: &Locus,
-    ) -> Result<Vec<Vec<u8>>> {
+    ) -> Result<DecodedBevy> {
         let locations = parse_index_bounded(index, self.chunks_in_segment, index_locus)?;
-        let mut chunks = Vec::with_capacity(locations.len());
+        let mut decoded = DecodedBevy {
+            chunks: Vec::with_capacity(locations.len()),
+            past_end: Vec::new(),
+        };
         for (chunk_index, location) in locations.iter().enumerate() {
+            let chunk_number = self.chunk_number(bevy_index, chunk_index);
             let chunk_locus = bevy_locus.clone().byte_offset(location.offset);
+            if self.begins_past_end(chunk_number) {
+                decoded.past_end.push(self.describe_past_end(
+                    chunk_number,
+                    bevy_name,
+                    bevy,
+                    *location,
+                    chunk_index,
+                    &chunk_locus,
+                ));
+                continue;
+            }
             let chunk = slice_chunk(bevy, *location, chunk_index, &chunk_locus)?;
-            chunks.push(decompress_chunk(
+            decoded.chunks.push(decompress_chunk(
                 self.codec,
                 chunk,
                 self.chunk_size,
                 &chunk_locus,
             )?);
         }
-        Ok(chunks)
+        Ok(decoded)
+    }
+
+    /// The stream-wide number of chunk `within` of bevy `bevy_index`.
+    fn chunk_number(&self, bevy_index: u64, within: usize) -> u64 {
+        bevy_index
+            .saturating_mul(self.chunks_in_segment as u64)
+            .saturating_add(within as u64)
+    }
+
+    /// Whether chunk `chunk_number` begins at or after `aff4:size`.
+    ///
+    /// Every chunk before the last is a full `chunkSize` — [`refuse_short_chunk`]
+    /// holds both paths to that — so a chunk's first byte is its number times
+    /// the chunk size.
+    fn begins_past_end(&self, chunk_number: u64) -> bool {
+        chunk_number.saturating_mul(self.chunk_size as u64) >= self.size
+    }
+
+    /// Say what an index entry past the stream's end holds, without failing.
+    fn describe_past_end(
+        &self,
+        chunk_number: u64,
+        bevy_name: &str,
+        bevy: &[u8],
+        location: ChunkLocation,
+        chunk_index: usize,
+        locus: &Locus,
+    ) -> EntryPastEnd {
+        let content = match slice_chunk(bevy, location, chunk_index, locus) {
+            Err(error) => PastEndContent::NotLocated {
+                reason: finding_detail(&error),
+            },
+            Ok(stored) => {
+                match decode_chunk_permitting_empty(self.codec, stored, self.chunk_size, locus) {
+                    Ok(plain) => PastEndContent::Decoded {
+                        length: plain.len(),
+                        all_zero: plain.iter().all(|&b| b == 0),
+                    },
+                    Err(error) => PastEndContent::Undecodable {
+                        reason: finding_detail(&error),
+                    },
+                }
+            }
+        };
+        EntryPastEnd {
+            chunk_number,
+            bevy: bevy_name.to_owned(),
+            offset: location.offset,
+            stored_length: location.length,
+            content,
+        }
     }
 
     /// As [`ImageStream::read_all`], reporting each bevy as it completes.
@@ -295,6 +459,9 @@ impl ImageStream {
     /// `on_bevy` receives the count of bevies fully delivered so far, after the
     /// last chunk of each one reaches `sink`. Kept separate from `sink` so the
     /// sink's contract stays "bytes, in order, and nothing else".
+    ///
+    /// Returns the bevy-index entries found past the stream's declared end,
+    /// described rather than decoded — see [`EntryPastEnd`].
     ///
     /// # Errors
     ///
@@ -306,10 +473,11 @@ impl ImageStream {
         sink: &mut dyn FnMut(&[u8]) -> Result<()>,
         on_bevy: &mut dyn FnMut(u64),
         locus: &Locus,
-    ) -> Result<()> {
+    ) -> Result<Vec<EntryPastEnd>> {
         let volume_arn = volume.arn().clone();
         let locus = locus.clone().subject(self.arn.as_str());
         let mut delivered: u64 = 0;
+        let mut past_end = Vec::new();
 
         for bevy_index in 0..self.bevy_count() {
             if delivered >= self.size {
@@ -341,11 +509,20 @@ impl ImageStream {
             )?;
 
             for (chunk_index, location) in locations.iter().enumerate() {
-                if delivered >= self.size {
-                    break;
+                let chunk_locus = bevy_locus.clone().byte_offset(location.offset);
+                let chunk_number = self.chunk_number(bevy_index, chunk_index);
+                if self.begins_past_end(chunk_number) {
+                    past_end.push(self.describe_past_end(
+                        chunk_number,
+                        &bevy_name,
+                        &bevy,
+                        *location,
+                        chunk_index,
+                        &chunk_locus,
+                    ));
+                    continue;
                 }
 
-                let chunk_locus = bevy_locus.clone().byte_offset(location.offset);
                 let chunk = slice_chunk(&bevy, *location, chunk_index, &chunk_locus)?;
 
                 let mut plain = decompress_chunk(self.codec, chunk, self.chunk_size, &chunk_locus)?;
@@ -378,7 +555,7 @@ impl ImageStream {
             ));
         }
 
-        Ok(())
+        Ok(past_end)
     }
 }
 
